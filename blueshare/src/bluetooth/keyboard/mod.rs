@@ -13,7 +13,7 @@ use super::hid::characteristics::callback;
 use bluer::{AdapterEvent, Address};
 use bluer::{Adapter, adv::Advertisement, gatt::{CharacteristicWriter, local::{Application, CharacteristicControlEvent, ReqError, Service, characteristic_control}}};
 use futures::{FutureExt, StreamExt, pin_mut};
-use tokio::sync::{RwLock, mpsc, broadcast};
+use tokio::sync::{RwLock, mpsc, broadcast, oneshot};
 use log::{debug, info, warn};
 use tokio::task::JoinHandle;
 
@@ -21,9 +21,15 @@ use tokio::task::JoinHandle;
 
 
 #[derive(Clone, Copy, Debug)]
-enum KeyboardEvent {
-    PressKey(Target, u8),
-    ReleaseKey(Target, u8)
+enum KeyAction {
+    Press(u8),
+    Release(u8),
+}
+
+struct KeyboardEvent {
+    target: Target,
+    action: KeyAction,
+    acknowledgement: Option<oneshot::Sender<Result<(), KeyboardDeliveryError>>>,
 }
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -50,6 +56,29 @@ pub enum KeyboardTrySendError {
     QueueFull
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyboardDeliveryError {
+    ServerDied,
+    TargetDisconnected,
+    NotReady,
+    KeySlotsFull,
+    ReportFailed(String),
+}
+
+impl std::fmt::Display for KeyboardDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServerDied => write!(f, "keyboard server died"),
+            Self::TargetDisconnected => write!(f, "target disconnected during text delivery"),
+            Self::NotReady => write!(f, "keyboard input is not ready for the active HID protocol"),
+            Self::KeySlotsFull => write!(f, "keyboard cannot add another key while all six key slots are occupied"),
+            Self::ReportFailed(error) => write!(f, "keyboard report failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyboardDeliveryError {}
+
 pub struct Keyboard {
     channel: mpsc::Sender<KeyboardEvent>,
     _returns: broadcast::Receiver<KeyboardReturnEvent>, 
@@ -74,28 +103,45 @@ impl Keyboard {
     
 
     pub async fn press(&self, target: Target, keycode: u8) -> Result<(), KeyboardServerDied> {
-        match self.channel.send(KeyboardEvent::PressKey(target, keycode)).await {
-            Ok(_) => Ok(()),
-            Err(mpsc::error::SendError(_)) => Err(KeyboardServerDied)
-        }
+        self.send_event(target, KeyAction::Press(keycode)).await
+    }
+
+    /// Queue a key press and wait until the keyboard server has submitted its report.
+    pub async fn press_and_confirm(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+        self.send_confirmed_event(target, KeyAction::Press(keycode)).await
+    }
+
+    async fn send_event(&self, target: Target, action: KeyAction) -> Result<(), KeyboardServerDied> {
+        self.channel.send(KeyboardEvent { target, action, acknowledgement: None }).await
+            .map(|_| ())
+            .map_err(|_| KeyboardServerDied)
+    }
+
+    async fn send_confirmed_event(&self, target: Target, action: KeyAction) -> Result<(), KeyboardDeliveryError> {
+        let (sender, receiver) = oneshot::channel();
+        self.channel.send(KeyboardEvent { target, action, acknowledgement: Some(sender) }).await
+            .map_err(|_| KeyboardDeliveryError::ServerDied)?;
+        receiver.await.unwrap_or(Err(KeyboardDeliveryError::ServerDied))
     }
     #[allow(dead_code)]
     pub fn try_press(&self, target: Target, keycode: u8) -> Result<(), KeyboardTrySendError> {
-        match self.channel.try_send(KeyboardEvent::PressKey(target, keycode)) {
+        match self.channel.try_send(KeyboardEvent { target, action: KeyAction::Press(keycode), acknowledgement: None }) {
             Ok(_) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(KeyboardTrySendError::QueueFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(KeyboardTrySendError::ServerDied)
         }
     }
     pub async fn release(&self, target: Target, keycode: u8) -> Result<(), KeyboardServerDied> {
-        match self.channel.send(KeyboardEvent::ReleaseKey(target, keycode)).await {
-            Ok(_) => Ok(()),
-            Err(mpsc::error::SendError(_)) => Err(KeyboardServerDied)
-        }
+        self.send_event(target, KeyAction::Release(keycode)).await
+    }
+
+    /// Queue a key release and wait until the keyboard server has submitted its report.
+    pub async fn release_and_confirm(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+        self.send_confirmed_event(target, KeyAction::Release(keycode)).await
     }
     #[allow(dead_code)]
     pub fn try_release(&self, target: Target, keycode: u8) -> Result<(), KeyboardTrySendError> {
-        match self.channel.try_send(KeyboardEvent::ReleaseKey(target, keycode)) {
+        match self.channel.try_send(KeyboardEvent { target, action: KeyAction::Release(keycode), acknowledgement: None }) {
             Ok(_) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(KeyboardTrySendError::QueueFull),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(KeyboardTrySendError::ServerDied)
@@ -161,30 +207,23 @@ impl Default for KeyboardState {
     }
 }
 impl KeyboardState {
-    async fn send_report(&self) {
-        let report = {
-            let mut report = [0; 8];
-            report[0] = self.modifiers;
-            report[2..].clone_from_slice(&self.keys);
-            
-            debug!("?? {:?}", report);
-            report
-        };
+    async fn send_report(&self) -> Result<(), KeyboardDeliveryError> {
+        let mut report = [0; 8];
+        report[0] = self.modifiers;
+        report[2..].clone_from_slice(&self.keys);
 
         let reporter = match self.protocol {
-            Protocol::Boot => &self.boot,
-            Protocol::Report => &self.report
-        };
-        if let Some(reporter) = reporter {
-            if let Err(error) = reporter.send(&report).await {
-                warn!("Failed to send keyboard report to {}: {}", reporter.device_address(), error);
-            }
+            Protocol::Boot => self.boot.as_ref(),
+            Protocol::Report => self.report.as_ref(),
         }
+        .ok_or(KeyboardDeliveryError::NotReady)?;
 
+        reporter.send(&report).await
+            .map_err(|error| KeyboardDeliveryError::ReportFailed(error.to_string()))
     }
 
     pub fn is_ready(&self) -> bool {
-        self.report.is_some() || self.boot.is_some()
+        protocol_has_writer(self.protocol, self.boot.is_some(), self.report.is_some())
     }
 
     pub fn led_state(&self) -> impl Iterator<Item=(Led, bool)> {
@@ -192,6 +231,92 @@ impl KeyboardState {
             (led, (1<<offset) & self.leds != 0)
         })
     }
+}
+
+fn protocol_has_writer(protocol: Protocol, boot_ready: bool, report_ready: bool) -> bool {
+    match protocol {
+        Protocol::Boot => boot_ready,
+        Protocol::Report => report_ready,
+    }
+}
+
+fn retain_first_error<E>(
+    result: &mut Result<(), E>,
+    next: Result<(), E>,
+) {
+    if result.is_ok() {
+        *result = next;
+    }
+}
+
+fn checked_delivery_result(
+    target_found: bool,
+    result: Result<(), KeyboardDeliveryError>,
+) -> Result<(), KeyboardDeliveryError> {
+    if target_found {
+        result
+    } else {
+        Err(KeyboardDeliveryError::TargetDisconnected)
+    }
+}
+
+async fn apply_to_all<I, T, F, Fut, E>(items: I, mut apply: F) -> (usize, Result<(), E>)
+where
+    I: IntoIterator<Item = T>,
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+{
+    let mut count = 0;
+    let mut result = Ok(());
+    for item in items {
+        count += 1;
+        retain_first_error(&mut result, apply(item).await);
+    }
+    (count, result)
+}
+
+async fn apply_key_action(
+    device: &mut KeyboardState,
+    action: KeyAction,
+    force_report: bool,
+) -> Result<(), KeyboardDeliveryError> {
+    let previous_keys = device.keys;
+    let previous_modifiers = device.modifiers;
+
+    match action {
+        KeyAction::Press(keycode) if (0xE0..=0xE7).contains(&keycode) => {
+            let index = keycode - 0xE0;
+            device.modifiers |= 1 << index;
+        }
+        KeyAction::Press(keycode) if !device.keys.contains(&keycode) => {
+            if let Some(empty) = device.keys.iter().position(|key| *key == 0) {
+                device.keys[empty] = keycode;
+            } else {
+                return Err(KeyboardDeliveryError::KeySlotsFull);
+            }
+        }
+        KeyAction::Press(_) => {}
+        KeyAction::Release(keycode) if (0xE0..=0xE7).contains(&keycode) => {
+            let index = keycode - 0xE0;
+            device.modifiers &= !(1 << index);
+        }
+        KeyAction::Release(keycode) => {
+            if let Some(index) = device.keys.iter().position(|key| *key == keycode) {
+                device.keys[index] = 0;
+            }
+        }
+    }
+
+    if device.keys == previous_keys && device.modifiers == previous_modifiers && !force_report {
+        return Ok(());
+    }
+
+    if let Err(error) = device.send_report().await {
+        device.keys = previous_keys;
+        device.modifiers = previous_modifiers;
+        return Err(error);
+    }
+    Ok(())
 }
 
 const DEFAULT_STATE: KeyboardState = KeyboardState {
@@ -365,33 +490,21 @@ async fn keyboard_server(mut receiver: mpsc::Receiver<KeyboardEvent>, return_sen
         let event = events().await?;
         let mut state = state.write().await;
         match event {
-            Event::Keyboard(KeyboardEvent::PressKey(target, keycode)) => {
-                for device in state.get_targets(target) {
-                    // Check if the key is a modifier 
-                    if (0xE0..=0xE7).contains(&keycode) {
-                        let index = keycode - 0xE0;
-                        device.modifiers |= 0x1<<index; // Set the modifier's bit field
-                        device.send_report().await;
-                    } else if !device.keys.contains(&keycode) {
-                        if let Some(empty) = device.keys.iter().position(|k| *k == 0) {
-                            device.keys[empty] = keycode;
-                        };
-                        device.send_report().await;
+            Event::Keyboard(event) => {
+                let KeyboardEvent { target, action, acknowledgement } = event;
+                let force_report = acknowledgement.is_some() && matches!(action, KeyAction::Release(_));
+                let (target_count, mut result) = apply_to_all(state.get_targets(target), |device| async move {
+                    apply_key_action(device, action, force_report).await
+                }).await;
+
+                if let Some(acknowledgement) = acknowledgement {
+                    result = checked_delivery_result(target_count > 0, result);
+                    if let Err(error) = &result {
+                        warn!("Failed to deliver keyboard event: {}", error);
                     }
-                }
-                
-            },
-            Event::Keyboard(KeyboardEvent::ReleaseKey(target, keycode)) => {
-                for device in state.get_targets(target) {
-                    // Check if the key is a modifier 
-                    if (0xE0..=0xE7).contains(&keycode) {
-                        let index = keycode - 0xE0;
-                        device.modifiers &= !(0x1<<index); // Clear the modifier's bit field
-                        device.send_report().await;
-                    } else if let Some(key) = device.keys.iter().position(|k| *k==keycode) {
-                        device.keys[key] = 0;
-                        device.send_report().await;
-                    }
+                    let _ = acknowledgement.send(result);
+                } else if let Err(error) = &result {
+                    warn!("Failed to deliver keyboard event: {}", error);
                 }
             },
             Event::BootReportNotify(writer) => {
@@ -407,9 +520,76 @@ async fn keyboard_server(mut receiver: mpsc::Receiver<KeyboardEvent>, return_sen
             },
         }
     }
+}
 
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
 
+    #[test]
+    fn readiness_requires_a_writer_for_the_active_protocol() {
+        assert!(protocol_has_writer(Protocol::Report, false, true));
+        assert!(!protocol_has_writer(Protocol::Boot, false, true));
+        assert!(protocol_has_writer(Protocol::Boot, true, false));
+        assert!(!protocol_has_writer(Protocol::Report, true, false));
+    }
 
+    #[test]
+    fn confirmed_event_reports_a_missing_target() {
+        assert_eq!(
+            checked_delivery_result(true, Ok(())),
+            Ok(())
+        );
+        assert_eq!(
+            checked_delivery_result(false, Ok(())),
+            Err(KeyboardDeliveryError::TargetDisconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_continues_after_a_target_error_and_keeps_the_first_error() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let visited = Arc::new(AtomicUsize::new(0));
+        let counter = visited.clone();
+        let (target_count, result) = apply_to_all([0, 1], move |target| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if target == 0 {
+                    Err("first target failed")
+                } else {
+                    Ok(())
+                }
+            }
+        }).await;
+
+        assert_eq!(target_count, 2);
+        assert_eq!(visited.load(Ordering::SeqCst), 2);
+        assert_eq!(result, Err("first target failed"));
+    }
+
+    #[tokio::test]
+    async fn failed_report_does_not_leave_a_key_in_server_state() {
+        let mut state = KeyboardState::default();
+        assert_eq!(
+            apply_key_action(&mut state, KeyAction::Press(0x04), false).await,
+            Err(KeyboardDeliveryError::NotReady)
+        );
+        assert_eq!(state.keys, [0; 6]);
+        assert_eq!(state.modifiers, 0);
+    }
+
+    #[tokio::test]
+    async fn full_key_report_returns_an_error_instead_of_silent_success() {
+        let mut state = KeyboardState::default();
+        state.keys = [4, 5, 6, 7, 8, 9];
+        assert_eq!(
+            apply_key_action(&mut state, KeyAction::Press(10), false).await,
+            Err(KeyboardDeliveryError::KeySlotsFull)
+        );
+        assert_eq!(state.keys, [4, 5, 6, 7, 8, 9]);
+    }
 }
 
 

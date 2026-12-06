@@ -2,7 +2,10 @@ use std::{fmt, time::Duration};
 
 use keycode::{KeyMap, KeyMappingCode};
 
-use crate::bluetooth::{Target, keyboard::Keyboard};
+use crate::bluetooth::{Target, keyboard::{Keyboard, KeyboardDeliveryError}};
+
+/// Maximum delay accepted between individual HID keyboard reports.
+pub const MAX_DELAY_MS: u32 = 1_000;
 
 // USB HID usage for the left shift key. The keyboard server treats 0xE0..=0xE7 as modifiers.
 const LEFT_SHIFT: u8 = 0xE1;
@@ -80,10 +83,11 @@ pub fn char_to_hid(character: char) -> Option<(u8, bool)> {
     Some((KeyMap::from(code).usb as u8, shift))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextError {
     UnsupportedCharacter { character: char, position: usize },
-    ServerDied,
+    DelayTooLong { requested_ms: u32, maximum_ms: u32 },
+    DeliveryFailed(KeyboardDeliveryError),
 }
 impl fmt::Display for TextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,11 +97,27 @@ impl fmt::Display for TextError {
                 "cannot type character {:?} at position {}; only US keyboard characters are supported",
                 character, position
             ),
-            Self::ServerDied => write!(f, "keyboard server died"),
+            Self::DelayTooLong { requested_ms, maximum_ms } => write!(
+                f,
+                "delay {} ms exceeds the maximum of {} ms",
+                requested_ms, maximum_ms
+            ),
+            Self::DeliveryFailed(error) => write!(f, "keyboard delivery failed: {}", error),
         }
     }
 }
 impl std::error::Error for TextError {}
+
+/// Convert an API delay to a bounded duration. Zero retains the historical 1 ms minimum.
+pub fn delay_from_ms(delay_ms: u32) -> Result<Duration, TextError> {
+    if delay_ms > MAX_DELAY_MS {
+        return Err(TextError::DelayTooLong {
+            requested_ms: delay_ms,
+            maximum_ms: MAX_DELAY_MS,
+        });
+    }
+    Ok(Duration::from_millis(delay_ms.max(1) as u64))
+}
 
 /// Check that every character in `text` can be typed before sending anything.
 pub fn validate_text(text: &str) -> Result<(), TextError> {
@@ -109,13 +129,38 @@ pub fn validate_text(text: &str) -> Result<(), TextError> {
     Ok(())
 }
 
-/// Type `text` on `target` by pressing and releasing keys with `delay` between events.
+trait KeySink {
+    async fn press(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError>;
+    async fn release(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError>;
+}
+
+impl KeySink for Keyboard {
+    async fn press(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+        self.press_and_confirm(target, keycode).await
+    }
+
+    async fn release(&self, target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+        self.release_and_confirm(target, keycode).await
+    }
+}
+
+/// Type `text` using acknowledged keyboard reports, with a bounded delay between events.
 pub async fn type_text(
     keyboard: &Keyboard,
     target: Target,
     text: &str,
-    delay: Duration,
+    delay_ms: u32,
 ) -> Result<(), TextError> {
+    type_text_with_sink(keyboard, target, text, delay_ms).await
+}
+
+async fn type_text_with_sink(
+    keyboard: &impl KeySink,
+    target: Target,
+    text: &str,
+    delay_ms: u32,
+) -> Result<(), TextError> {
+    let delay = delay_from_ms(delay_ms)?;
     // Normalize Windows line endings so they produce a single Enter.
     let text = text.replace("\r\n", "\n");
     validate_text(&text)?;
@@ -124,17 +169,36 @@ pub async fn type_text(
         let (keycode, shift) = char_to_hid(character).expect("text was validated");
 
         if shift {
-            keyboard.press(target, LEFT_SHIFT).await.map_err(|_| TextError::ServerDied)?;
+            if let Err(error) = keyboard.press(target, LEFT_SHIFT).await {
+                let _ = keyboard.release(target, LEFT_SHIFT).await;
+                return Err(TextError::DeliveryFailed(error));
+            }
             tokio::time::sleep(delay).await;
         }
 
-        keyboard.press(target, keycode).await.map_err(|_| TextError::ServerDied)?;
+        if let Err(error) = keyboard.press(target, keycode).await {
+            let _ = keyboard.release(target, keycode).await;
+            if shift {
+                let _ = keyboard.release(target, LEFT_SHIFT).await;
+            }
+            return Err(TextError::DeliveryFailed(error));
+        }
         tokio::time::sleep(delay).await;
-        keyboard.release(target, keycode).await.map_err(|_| TextError::ServerDied)?;
+
+        if let Err(error) = keyboard.release(target, keycode).await {
+            let _ = keyboard.release(target, keycode).await;
+            if shift {
+                let _ = keyboard.release(target, LEFT_SHIFT).await;
+            }
+            return Err(TextError::DeliveryFailed(error));
+        }
         tokio::time::sleep(delay).await;
 
         if shift {
-            keyboard.release(target, LEFT_SHIFT).await.map_err(|_| TextError::ServerDied)?;
+            if let Err(error) = keyboard.release(target, LEFT_SHIFT).await {
+                let _ = keyboard.release(target, LEFT_SHIFT).await;
+                return Err(TextError::DeliveryFailed(error));
+            }
             tokio::time::sleep(delay).await;
         }
     }
@@ -186,6 +250,130 @@ mod tests {
         assert_eq!(
             validate_text("héllo"),
             Err(TextError::UnsupportedCharacter { character: 'é', position: 1 })
+        );
+    }
+
+    #[test]
+    fn maps_all_printable_us_punctuation() {
+        let mappings = [
+            ('!', 0x1e, true), ('"', 0x34, true), ('#', 0x20, true), ('$', 0x21, true),
+            ('%', 0x22, true), ('&', 0x24, true), ('\'', 0x34, false), ('(', 0x26, true),
+            (')', 0x27, true), ('*', 0x25, true), ('+', 0x2e, true), (',', 0x36, false),
+            ('-', 0x2d, false), ('.', 0x37, false), ('/', 0x38, false), (':', 0x33, true),
+            (';', 0x33, false), ('<', 0x36, true), ('=', 0x2e, false), ('>', 0x37, true),
+            ('?', 0x38, true), ('@', 0x1f, true), ('[', 0x2f, false), ('\\', 0x31, false),
+            (']', 0x30, false), ('^', 0x23, true), ('_', 0x2d, true), ('`', 0x35, false),
+            ('{', 0x2f, true), ('|', 0x31, true), ('}', 0x30, true), ('~', 0x35, true),
+        ];
+
+        for (character, keycode, shift) in mappings {
+            assert_eq!(char_to_hid(character), Some((keycode, shift)), "{character:?}");
+        }
+        for character in ' '..='~' {
+            assert!(char_to_hid(character).is_some(), "{character:?}");
+        }
+    }
+
+    #[test]
+    fn enforces_delay_bounds_and_preserves_zero_minimum() {
+        assert_eq!(delay_from_ms(0), Ok(Duration::from_millis(1)));
+        assert_eq!(delay_from_ms(MAX_DELAY_MS), Ok(Duration::from_millis(MAX_DELAY_MS as u64)));
+        assert_eq!(
+            delay_from_ms(MAX_DELAY_MS + 1),
+            Err(TextError::DelayTooLong { requested_ms: MAX_DELAY_MS + 1, maximum_ms: MAX_DELAY_MS })
+        );
+        assert!(matches!(
+            delay_from_ms(u32::MAX),
+            Err(TextError::DelayTooLong { requested_ms: u32::MAX, maximum_ms: MAX_DELAY_MS })
+        ));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RecordedEvent {
+        Press(u8),
+        Release(u8),
+    }
+
+    struct TestKeyboard {
+        events: std::sync::Mutex<Vec<RecordedEvent>>,
+        fail_at: Option<usize>,
+    }
+
+    impl TestKeyboard {
+        fn new(fail_at: Option<usize>) -> Self {
+            Self { events: std::sync::Mutex::new(Vec::new()), fail_at }
+        }
+
+        fn record(&self, event: RecordedEvent) -> Result<(), KeyboardDeliveryError> {
+            let mut events = self.events.lock().unwrap();
+            let index = events.len();
+            events.push(event);
+            if self.fail_at == Some(index) {
+                Err(KeyboardDeliveryError::ReportFailed("test failure".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl KeySink for TestKeyboard {
+        async fn press(&self, _target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+            self.record(RecordedEvent::Press(keycode))
+        }
+
+        async fn release(&self, _target: Target, keycode: u8) -> Result<(), KeyboardDeliveryError> {
+            self.record(RecordedEvent::Release(keycode))
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_press_release_sequence_and_releases_shift() {
+        let keyboard = TestKeyboard::new(None);
+        type_text_with_sink(&keyboard, Target::Broadcast, "aA", 0).await.unwrap();
+        assert_eq!(
+            *keyboard.events.lock().unwrap(),
+            vec![
+                RecordedEvent::Press(0x04),
+                RecordedEvent::Release(0x04),
+                RecordedEvent::Press(LEFT_SHIFT),
+                RecordedEvent::Press(0x04),
+                RecordedEvent::Release(0x04),
+                RecordedEvent::Release(LEFT_SHIFT),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn normalizes_crlf_to_one_enter_and_prevalidates_before_sending() {
+        let keyboard = TestKeyboard::new(None);
+        type_text_with_sink(&keyboard, Target::Broadcast, "\r\n", 0).await.unwrap();
+        assert_eq!(
+            *keyboard.events.lock().unwrap(),
+            vec![RecordedEvent::Press(0x28), RecordedEvent::Release(0x28)]
+        );
+
+        let invalid = TestKeyboard::new(None);
+        assert!(matches!(
+            type_text_with_sink(&invalid, Target::Broadcast, "aé", 0).await,
+            Err(TextError::UnsupportedCharacter { character: 'é', position: 1 })
+        ));
+        assert!(invalid.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reports_delivery_failure_and_attempts_release_cleanup() {
+        let keyboard = TestKeyboard::new(Some(1));
+        assert_eq!(
+            type_text_with_sink(&keyboard, Target::Broadcast, "a", 0).await,
+            Err(TextError::DeliveryFailed(KeyboardDeliveryError::ReportFailed("test failure".into())))
+        );
+        assert_eq!(
+            *keyboard.events.lock().unwrap(),
+            vec![
+                RecordedEvent::Press(0x04),
+                RecordedEvent::Release(0x04),
+                RecordedEvent::Release(0x04),
+            ]
         );
     }
 }

@@ -2,7 +2,7 @@ use std::{
     collections::{
         HashMap, 
         hash_map::Entry
-    }, fmt::Pointer, ops::Deref, path::Path, str::FromStr, sync::Arc, time::Duration,
+    }, fmt::Pointer, ops::Deref, path::Path, str::FromStr, sync::Arc,
 };
 
 use never_say_never::Never;
@@ -245,7 +245,8 @@ impl Bluekey {
                 keyboard_escape_shortcut: escape_shortcut
             };
             let keyboard_interface = KeyboardInterface {
-                keyboard: keyboard.clone()
+                keyboard: keyboard.clone(),
+                send_text_lock: Mutex::new(()),
             };
 
             let bus = match bus {
@@ -382,23 +383,40 @@ impl Config {
 }
 
 struct KeyboardInterface {
-    keyboard: Arc<Keyboard>
+    keyboard: Arc<Keyboard>,
+    send_text_lock: Mutex<()>,
 }
+
+fn text_error_to_dbus(error: text::TextError) -> zbus::fdo::Error {
+    match error {
+        invalid @ text::TextError::UnsupportedCharacter { .. }
+        | invalid @ text::TextError::DelayTooLong { .. } => {
+            zbus::fdo::Error::InvalidArgs(invalid.to_string())
+        }
+        delivery @ text::TextError::DeliveryFailed(_) => {
+            zbus::fdo::Error::Failed(delivery.to_string())
+        }
+    }
+}
+
 #[interface(name = "us.colbystuff.Bluekey.Keyboard1")]
 impl KeyboardInterface {
     /// Type a string on a connected Bluetooth device using the emulated keyboard.
+    /// Success means local GATT writers accepted the reports, not that the remote application processed them.
     async fn send_text(&self, mac: &str, content: &str, delay_ms: u32) -> Result<(), zbus::fdo::Error> {
         let address = Address::from_str(mac).map_err(|_| zbus::fdo::Error::InvalidArgs("Invalid MAC address".into()))?;
+        text::delay_from_ms(delay_ms).map_err(text_error_to_dbus)?;
+        text::validate_text(content).map_err(text_error_to_dbus)?;
 
+        let _send_guard = self.send_text_lock.lock().await;
         let devices = self.keyboard.devices().map_err(|_| zbus::fdo::Error::Failed("Keyboard server is not running".into()))?;
         let ready = devices.get(address, |state| state.map(|state| state.is_ready()).unwrap_or(false)).await;
         if !ready {
             return Err(zbus::fdo::Error::Failed(format!("Device {} is not connected or has not enabled keyboard input", address)));
         }
 
-        let delay = Duration::from_millis(delay_ms.max(1) as u64);
-        text::type_text(&self.keyboard, Target::Target(address), content, delay).await
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        text::type_text(&self.keyboard, Target::Target(address), content, delay_ms).await
+            .map_err(text_error_to_dbus)
     }
 }
 
@@ -444,4 +462,36 @@ async fn dameon() -> Result<(), Error> {
     }
     
 
+}
+
+#[cfg(test)]
+mod send_text_tests {
+    use super::*;
+    use blueshare::bluetooth::keyboard::KeyboardDeliveryError;
+
+    #[test]
+    fn invalid_text_maps_to_dbus_invalid_args() {
+        let error = text_error_to_dbus(text::TextError::UnsupportedCharacter {
+            character: 'é',
+            position: 2,
+        });
+        assert!(matches!(error, zbus::fdo::Error::InvalidArgs(_)));
+    }
+
+    #[test]
+    fn excessive_delay_maps_to_dbus_invalid_args() {
+        let error = text_error_to_dbus(text::TextError::DelayTooLong {
+            requested_ms: text::MAX_DELAY_MS + 1,
+            maximum_ms: text::MAX_DELAY_MS,
+        });
+        assert!(matches!(error, zbus::fdo::Error::InvalidArgs(_)));
+    }
+
+    #[test]
+    fn delivery_failure_maps_to_dbus_failed() {
+        let error = text_error_to_dbus(text::TextError::DeliveryFailed(
+            KeyboardDeliveryError::TargetDisconnected,
+        ));
+        assert!(matches!(error, zbus::fdo::Error::Failed(_)));
+    }
 }

@@ -60,14 +60,15 @@ Options:
       --user            Use the user's bus
       --mac <MAC>       MAC address of the target device
       --alias <ALIAS>   Name/alias of the target device
-      --delay <DELAY>   Delay between key events in milliseconds [default: 10]
+      --delay <DELAY>   Delay between key events in milliseconds (0–1000; zero uses 1 ms) [default: 10]
       --enter           Append an Enter key after the text
   -h, --help            Print help
 ```
 
 The `send` command types the given text on a paired and connected Bluetooth device using the emulated HID keyboard.
 Text is interpreted using a US keyboard layout, so characters not available on a US keyboard(for example `é` or emoji) are rejected.
-If characters are dropped on a slow connection, increase `--delay`.
+The delay is limited to 1000 ms per key event; zero uses a 1 ms delay.
+Bluekey waits until each keyboard report is accepted by the local GATT writer. A successful command does not confirm that the remote device processed every key, so delivery remains best-effort. Disconnects, keyboard rollover, and local report-write errors are returned as failures. If a slow connection drops characters without a write error, increase `--delay` up to 1000 ms.
 
 ### Connecting a Device
 
